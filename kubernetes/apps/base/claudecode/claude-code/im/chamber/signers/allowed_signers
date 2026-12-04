@@ -4,3 +4,4 @@
 # an agent session is refused. Revoked with `chamber-signers revoke PERSON FINGERPRINT` (the line moves to revoked_signers).
 # 2026-11-17: no key yet — the first one is made on the MacBook (agent-delegation-envelope tasks 1.1 / 4.2).
 ferry133 namespaces="chamber-directive" sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBC1KNeH2wHs03DqoVh37aP8RCbWR43FTybofRzWGXPeotHwphlOdTF1lRTDn/RYVxuuHVTxOj7IGnhOuoU+rlbsAAAAEc3NoOg== added-2026-11-20
+ferry133 namespaces="chamber-directive" ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJJWrFhdvATVVk25xF8DydNNCCDOQjz18Ot+rK787f6uBV1W1BK1nmprScs0HzjnTrSkBLj6Dugwm3leJExUPZY= added-2026-12-04
