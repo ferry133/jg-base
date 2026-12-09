@@ -18,6 +18,12 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get", "list"]
+  # `get` only: hindsight's database is a StatefulSet (ferry133/jg-base#295),
+  # probed and exec'd by name. Without this the probe answers Forbidden, which
+  # dump_db reports as a failure -- loudly, not as "not installed".
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
