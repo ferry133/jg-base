@@ -86,12 +86,21 @@ data:
     # the retention block for why this file avoids clever constructs.
     DUMPED_NAMES="" ABSENT_NAMES="" BROKEN_NAMES="" UNCAP_NAMES=""
 
+    # The workload is named as kind/name (`deploy/postgres`,
+    # `statefulset/hindsight-postgresql`): kubectl takes that form for both the
+    # probe and the exec, so a StatefulSet needs no second code path
+    # (ferry133/jg-base#295 -- hindsight's database comes from a Helm chart
+    # that only ships a StatefulSet). The published name stays `<ns>/<name>`,
+    # WITHOUT the kind, so every key that existed before #295 reads exactly as
+    # it did: `dumped` is compared against the previous run's below, and a
+    # renamed key would read as "absent now" -- a REGRESSION nobody caused.
     dump_db() {
-      local engine="$1" ns="$2" deploy="$3" out="$4"
+      local engine="$1" ns="$2" ref="$3" out="$4"
+      local deploy="${ref#*/}"
       # 2>&1 >/dev/null keeps stderr and discards stdout: what the probe says on
       # failure is the whole point of running it this way.
       local probe
-      if ! probe="$(kubectl -n "$ns" get deploy "$deploy" 2>&1 >/dev/null)"; then
+      if ! probe="$(kubectl -n "$ns" get "$ref" 2>&1 >/dev/null)"; then
         if [[ "$probe" == *NotFound* ]]; then
           # Absent is a normal state — each cluster installs a subset of the
           # extras — but it is reported rather than skipped in silence. Silence
@@ -147,7 +156,7 @@ data:
       esac
 
       log "dumping ${ns}/${deploy}"
-      if kubectl -n "$ns" exec "deploy/${deploy}" -- sh -c "$cmd" \
+      if kubectl -n "$ns" exec "$ref" -- sh -c "$cmd" \
            > "$STAGE/${out}.sql" 2>"$WORK/err"; then
         if [[ -s "$STAGE/${out}.sql" ]]; then
           log "  $(wc -c <"$STAGE/${out}.sql") bytes"
@@ -162,15 +171,78 @@ data:
       fi
     }
 
-    # Every database extra the cluster template recognises (#BlockTierExtras in
-    # cluster.schema.cue). Exhaustive on purpose: a cluster states what it does
-    # not have, so "that database was never covered" cannot be reached by an
-    # entry quietly missing from this list — which is exactly how both MariaDB
-    # extras went uncovered from the day this script was written.
-    dump_db postgres db         postgres default-postgres
-    dump_db postgres claudecode postgres claudecode-postgres
-    dump_db mariadb  default    mariadb  default-mariadb
-    dump_db mariadb  freepbx    mariadb  freepbx-mariadb
+    # A file tree inside a running pod, captured the same way as the
+    # claude-code config volumes below: exec + tar, nothing mounted. Same
+    # outcomes as a database -- absent when the workload is not installed,
+    # failed when the probe cannot answer or the capture is empty -- and the
+    # same published name shape, `<ns>/<label>`.
+    capture_tree() {
+      local ns="$1" ref="$2" parent="$3" dir="$4" out="$5" label="$6"
+      local name="${ns}/${label}" probe
+      if ! probe="$(kubectl -n "$ns" get "$ref" 2>&1 >/dev/null)"; then
+        if [[ "$probe" == *NotFound* ]]; then
+          log "${name}: not installed (${ref})"
+          ABSENT=$((ABSENT + 1)); ABSENT_NAMES="${ABSENT_NAMES} ${name}"
+        else
+          log "${name}: ERROR: cannot determine whether ${ref} exists: ${probe}"
+          BROKEN=$((BROKEN + 1)); FAILED=1; BROKEN_NAMES="${BROKEN_NAMES} ${name}"
+        fi
+        return 0
+      fi
+      log "capturing ${name} (${ref}:${parent}/${dir})"
+      # -C parent dir, so the archive unpacks as dir/ rather than an absolute
+      # path.
+      if kubectl -n "$ns" exec "$ref" -- tar -czf - -C "$parent" "$dir" \
+           > "$STAGE/${out}" 2>"$WORK/err"; then
+        if [[ -s "$STAGE/${out}" ]]; then
+          log "  $(wc -c <"$STAGE/${out}") bytes"
+          DUMPED=$((DUMPED + 1)); DUMPED_NAMES="${DUMPED_NAMES} ${name}"
+        else
+          log "  ERROR: capture is empty"; rm -f "$STAGE/${out}"
+          BROKEN=$((BROKEN + 1)); FAILED=1; BROKEN_NAMES="${BROKEN_NAMES} ${name}"
+        fi
+      else
+        log "  ERROR: $(tail -1 "$WORK/err")"; rm -f "$STAGE/${out}"
+        BROKEN=$((BROKEN + 1)); FAILED=1; BROKEN_NAMES="${BROKEN_NAMES} ${name}"
+      fi
+    }
+
+    # Every database the fleet's repos ship. Exhaustive on purpose: a cluster
+    # states what it does not have, so "that database was never covered"
+    # cannot be reached by an entry quietly missing from this list — which is
+    # exactly how both MariaDB extras went uncovered from the day this script
+    # was written, and how rakazo and hindsight went uncovered from the day
+    # jg-jiahd installed them (ferry133/jg-base#295, 2026-12-10).
+    #
+    # This list used to point at #BlockTierExtras in jgct's cluster.schema.cue.
+    # That definition was removed in jgct#269 (e06eed4), so the pointer led
+    # nowhere. There is no machine-readable list to point at now: when an extra
+    # with state is added to jg-base or jg-extras, add it here.
+    dump_db postgres db         deploy/postgres default-postgres
+    dump_db postgres claudecode deploy/postgres claudecode-postgres
+    dump_db mariadb  default    deploy/mariadb  default-mariadb
+    dump_db mariadb  freepbx    deploy/mariadb  freepbx-mariadb
+
+    # jg-extras rakazo/rakazo. Upstream backs up two things and restores them
+    # as a pair: the database dump and the `data/` tree (docs/self-host-
+    # backups.md, v0.21.0). The tree is read through rakazo-api, which mounts
+    # rakazo-data at /data; the worker mounts the same RWO volume on the same
+    # node. The two captures run back to back, NOT as one snapshot: a bot
+    # writing between them leaves a pair that is seconds apart. Upstream's
+    # own scripts take the same two steps in the same order.
+    # rakazo-web-assets is deliberately not here: it is a build product the
+    # web Deployment regenerates.
+    dump_db      postgres rakazo deploy/rakazo-postgres rakazo-postgres
+    capture_tree rakazo deploy/rakazo-api / data rakazo-data.tar.gz rakazo-data
+
+    # jg-extras hindsight/hindsight. Its database comes from the upstream Helm
+    # chart, which ships it as a StatefulSet (`<release>-postgresql`); the
+    # image is pgvector's, built on the official postgres image, so pg_dump is
+    # in it and POSTGRES_USER / POSTGRES_DB are set by the chart. That pg_dump
+    # over the local socket needs no password there is read from the image
+    # family (the official postgres image trusts local connections), NOT
+    # measured on a cluster as of this change.
+    dump_db postgres hindsight statefulset/hindsight-postgresql hindsight-postgresql
 
     log "databases: ${DUMPED} dumped, ${ABSENT} not installed, ${BROKEN} failed"
 
