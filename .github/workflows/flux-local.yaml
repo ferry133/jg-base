@@ -336,6 +336,10 @@ jobs:
       # line that does not sit after the upload line.
       - name: the offsite status patch speaks on success too
         run: bash scripts/check-offsite-status-patch-logs.sh
+      # jg-extras#41: rakazo's screen capability URLs stay out of both
+      # gateways' access logs.
+      - name: envoy access logs exclude /novnc/session/
+        run: bash scripts/check-envoy-accesslog-novnc.sh && bash scripts/check-envoy-accesslog-novnc.sh --self-test
       # #118: the report carries no row numbers -- `record()` emits the NAME --
       # so a number is repo dialect, resolvable only through the legend in
       # daily-check/README.md. That legend was missing 7 of 26 rows, 6 of them

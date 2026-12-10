@@ -24,6 +24,33 @@ spec:
   shutdown:
     drainTimeout: 180s
   telemetry:
+    # Access log: Envoy Gateway's default (JSON to stdout, every field it
+    # logs today) EXCEPT requests under /novnc/session/. That path carries
+    # rakazo's screen capability -- a URL that IS the authorization -- and
+    # upstream requires it be kept out of every proxy's logs
+    # (elie222/rakazo docs/self-host-kubernetes.md v0.21.0; jg-extras#41,
+    # where fleet-ops-02 measured the default logging x-envoy-origin-path).
+    # Same block on envoy-external below; check-envoy-accesslog-novnc.sh
+    # holds both.
+    #
+    # Why the block is spelled out instead of only adding `matches`: with
+    # `settings` present, Envoy Gateway v1.7.0 builds the log from them alone
+    # (internal/gatewayapi/listener.go), so the sink has to be stated; an
+    # omitted `format` is the same default JSON as before.
+    #
+    # ⚠️ A CEL expression that does not PARSE makes v1.7.0 fail the whole
+    # access-log translation (listener.go returns the error), not "ignore"
+    # it as the CRD text says. One that parses but never matches logs
+    # nothing for that request. Both directions were run through egctl
+    # v1.7.0 `x translate` before this merged.
+    accessLog:
+      settings:
+        - sinks:
+            - type: File
+              file:
+                path: /dev/stdout
+          matches:
+            - "!request.path.startsWith('/novnc/session/')"
     metrics:
       prometheus:
         compression:
@@ -80,6 +107,15 @@ spec:
   shutdown:
     drainTimeout: 180s
   telemetry:
+    # Same as EnvoyProxy `envoy` above (the reason is written there).
+    accessLog:
+      settings:
+        - sinks:
+            - type: File
+              file:
+                path: /dev/stdout
+          matches:
+            - "!request.path.startsWith('/novnc/session/')"
     metrics:
       prometheus:
         compression:
