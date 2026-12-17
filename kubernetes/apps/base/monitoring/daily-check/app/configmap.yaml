@@ -2698,6 +2698,144 @@ data:
       fi
     fi
 
+    # 34. Longhorn volume backups (ferry133/jg-base#299).
+    #
+    # Row 6 reads the `daily-backup` CronJob's last success, and that says the
+    # job ran, not that a backup exists: Longhorn's recurring job exits 0 when
+    # every volume fails. On jg-jiahd the target pointed at a dead NAS from
+    # 2026-10-30, every nightly job logged `Failed to run volume job` for all
+    # volumes and ended `Complete`, and row 6 printed ✅ every morning for
+    # about seven weeks without a single Longhorn backup.
+    #
+    # So this row asks Longhorn's own objects, in the order things break:
+    #   (1) BackupTarget `default` — no URL is skip (nothing was asked for);
+    #       `status.available` not true is fail, whatever the CronJob says.
+    #   (2) Which volumes a backup RecurringJob covers. A volume with no
+    #       recurring-job label of its own is in group `default` (Longhorn's
+    #       rule, and why recurringjob.yaml uses that group). A target with no
+    #       backup RecurringJob is skip: that is the "off" state
+    #       storage/longhorn/backup-ks.yaml describes, where the job is pruned
+    #       and the target survives in the cluster.
+    #   (3) Per ATTACHED covered volume, the newest Completed Backup: none or
+    #       older than 48h is fail, older than 26h is warn (row 6's and row 19's
+    #       thresholds — the job is daily). Each failure names namespace/PVC.
+    #   (4) Detached covered volumes are listed and NOT counted as covered:
+    #       Longhorn skips them (`Cannot create job for ... volume in state
+    #       detached`), so a green row must not imply they were backed up.
+    # Any list that cannot be read is warn, "measured nothing" — not skip,
+    # because skip here means "nothing to measure", and those are different.
+    #
+    # Guarded by scripts/check-longhorn-backup-row.sh, which sources this
+    # block and runs it against fixtures, including the jg-jiahd night.
+    LH_NAME="Longhorn volume backups"
+    LH_ERR=$(mktemp)
+    if ! LH_BT_JSON=$(kubectl -n longhorn-system get backuptargets.longhorn.io -o json 2>"$LH_ERR"); then
+      if grep -q "doesn't have a resource type" "$LH_ERR"; then
+        record skip "$LH_NAME" "Longhorn is not installed on this cluster (no backuptargets.longhorn.io resource)"
+      else
+        record warn "$LH_NAME" "could not read backuptargets.longhorn.io ($(head -c 160 "$LH_ERR" | tr '\n' ' ' | sed 's/ *$//')) — this row measured nothing"
+      fi
+    else
+      LH_URL=$(echo "$LH_BT_JSON" | jq -r '[.items[]? | select(.metadata.name == "default")][0].spec.backupTargetURL // ""' 2>/dev/null)
+      # Not `// "unset"`: jq's `//` treats false as absent, so the one value
+      # this row exists to catch would print as "unset" (the guard caught it).
+      LH_AVAIL=$(echo "$LH_BT_JSON" | jq -r '[.items[]? | select(.metadata.name == "default")][0].status.available | if . == null then "unset" else tostring end' 2>/dev/null)
+      if [[ -z "$LH_URL" ]]; then
+        record skip "$LH_NAME" "no backup target is configured (BackupTarget default has no URL), so no volume backup was asked for — this is not a statement that volumes are protected"
+      elif [[ "$LH_AVAIL" != "true" ]]; then
+        LH_WHY=$(echo "$LH_BT_JSON" | jq -r '[.items[]? | select(.metadata.name == "default")][0].status.conditions[]? | select(.type == "Unavailable" and .status == "True") | .message // .reason // ""' 2>/dev/null | head -1 | cut -c1-200)
+        record fail "$LH_NAME" "backup target ${LH_URL} is unavailable (status.available=${LH_AVAIL}${LH_WHY:+: ${LH_WHY}}) — no volume backup can succeed, whatever the daily-backup CronJob reports"
+      else
+        LH_RJ_JSON=$(kubectl -n longhorn-system get recurringjobs.longhorn.io -o json 2>/dev/null) || LH_RJ_JSON=""
+        LH_VOL_JSON=$(kubectl -n longhorn-system get volumes.longhorn.io -o json 2>/dev/null) || LH_VOL_JSON=""
+        LH_BK_JSON=$(kubectl -n longhorn-system get backups.longhorn.io -o json 2>/dev/null) || LH_BK_JSON=""
+        LH_MISSING=""
+        [[ -z "$LH_RJ_JSON" ]] && LH_MISSING+=" recurringjobs"
+        [[ -z "$LH_VOL_JSON" ]] && LH_MISSING+=" volumes"
+        [[ -z "$LH_BK_JSON" ]] && LH_MISSING+=" backups"
+        if [[ -n "$LH_MISSING" ]]; then
+          record warn "$LH_NAME" "target ${LH_URL} is available, but could not list longhorn.io${LH_MISSING} (RBAC or API error) — this row measured nothing about the volumes"
+        else
+          LH_DIR=$(mktemp -d)
+          echo "$LH_RJ_JSON" > "$LH_DIR/rj.json"
+          echo "$LH_VOL_JSON" > "$LH_DIR/vol.json"
+          echo "$LH_BK_JSON" > "$LH_DIR/bk.json"
+          # One line per volume: kind <TAB> namespace/pvc <TAB> value.
+          # The value is LAST on purpose — see row 6 on why an empty field
+          # anywhere but the end shifts every field after it under `read`.
+          LH_LINES=$(jq -nr --argjson now "$(date -u +%s)" \
+            --slurpfile rj "$LH_DIR/rj.json" --slurpfile vol "$LH_DIR/vol.json" --slurpfile bk "$LH_DIR/bk.json" '
+            def epoch: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
+            ($rj[0].items // [] | map(select(.spec.task == "backup" or .spec.task == "backup-force-create"))) as $jobs
+            | if ($jobs | length) == 0 then "nojob\t-\t"
+              else
+                ($bk[0].items // [] | map(select(.status.state == "Completed")
+                   | {v: (.status.volumeName // .metadata.labels["backup-volume"] // ""),
+                      t: (.status.backupCreatedAt // .status.snapshotCreatedAt // "")})) as $done
+                | ($vol[0].items // [])[]
+                | .metadata.name as $vn
+                | ([(.metadata.labels // {}) | to_entries[] | select(.value == "enabled") | .key
+                    | select(startswith("recurring-job.longhorn.io/") or startswith("recurring-job-group.longhorn.io/"))
+                    | select(. != "recurring-job.longhorn.io/source")]) as $own
+                | (if ($own | length) == 0 then ["recurring-job-group.longhorn.io/default"] else $own end) as $keys
+                | any($jobs[]; . as $j
+                    | any($keys[]; . == "recurring-job.longhorn.io/\($j.metadata.name)")
+                      or any(($j.spec.groups // [])[]; . as $g | any($keys[]; . == "recurring-job-group.longhorn.io/\($g)"))) as $member
+                | (if (.status.kubernetesStatus.pvcName // "") != ""
+                   then "\(.status.kubernetesStatus.namespace // "?")/\(.status.kubernetesStatus.pvcName)"
+                   else $vn end) as $id
+                | if ($member | not) then "unscheduled\t\($id)\t"
+                  elif .status.state != "attached" then "detached\t\($id)\t"
+                  else
+                    ([$done[] | select(.v == $vn) | .t]) as $ts
+                    | if ($ts | length) == 0 then "none\t\($id)\t"
+                      else ([$ts[] | epoch] | map(select(. != null))) as $eps
+                        | if ($eps | length) == 0 then "unparsed\t\($id)\t\($ts | max)"
+                          else ((($now - ($eps | max)) / 3600) | floor) as $age
+                            | if $age > 48 then "stale\t\($id)\t\($age)"
+                              elif $age > 26 then "late\t\($id)\t\($age)"
+                              else "ok\t\($id)\t\($age)" end
+                          end
+                      end
+                  end
+              end' 2>/dev/null | sort) || LH_LINES="jqerr"
+          rm -rf "$LH_DIR"
+          if [[ "$LH_LINES" == "jqerr" ]]; then
+            record warn "$LH_NAME" "could not evaluate the longhorn.io lists (jq failed on them) — this row measured nothing about the volumes"
+          elif [[ "$LH_LINES" == nojob* ]]; then
+            record skip "$LH_NAME" "target ${LH_URL} is available but no backup RecurringJob exists, so nothing schedules volume backups — the off state storage/longhorn/backup-ks.yaml describes; this row has nothing to measure"
+          else
+            LH_FAILS=(); LH_WARNS=(); LH_DET=(); LH_UNS=(); LH_OK=0; LH_ATT=0; LH_OLDEST=0
+            while IFS=$'\t' read -r LH_K LH_ID LH_V; do
+              case "$LH_K" in
+                ok)          LH_OK=$((LH_OK + 1)); LH_ATT=$((LH_ATT + 1)); (( LH_V > LH_OLDEST )) && LH_OLDEST=$LH_V ;;
+                late)        LH_WARNS+=("${LH_ID} last backup ${LH_V}h ago"); LH_ATT=$((LH_ATT + 1)) ;;
+                stale)       LH_FAILS+=("${LH_ID} last backup ${LH_V}h ago"); LH_ATT=$((LH_ATT + 1)) ;;
+                none)        LH_FAILS+=("${LH_ID} has no completed backup"); LH_ATT=$((LH_ATT + 1)) ;;
+                unparsed)    LH_WARNS+=("${LH_ID} backup time unparseable (${LH_V})"); LH_ATT=$((LH_ATT + 1)) ;;
+                detached)    LH_DET+=("$LH_ID") ;;
+                unscheduled) LH_UNS+=("$LH_ID") ;;
+              esac
+            done <<< "$LH_LINES"
+            lh_join() { local out; out=$(printf '%s, ' "$@"); echo "${out%, }"; }
+            LH_TAIL=""
+            [[ ${#LH_DET[@]} -gt 0 ]] && LH_TAIL+=" | detached, so not backed up and not counted: $(lh_join "${LH_DET[@]}")"
+            [[ ${#LH_UNS[@]} -gt 0 ]] && LH_TAIL+=" | in no backup RecurringJob: $(lh_join "${LH_UNS[@]}")"
+            if [[ ${#LH_FAILS[@]} -gt 0 ]]; then
+              record fail "$LH_NAME" "$(lh_join "${LH_FAILS[@]}")${LH_WARNS[*]:+ | also: $(lh_join "${LH_WARNS[@]}")} (${LH_OK} of ${LH_ATT} attached volumes fresh; target ${LH_URL})${LH_TAIL}"
+            elif [[ ${#LH_WARNS[@]} -gt 0 ]]; then
+              record warn "$LH_NAME" "$(lh_join "${LH_WARNS[@]}") (${LH_OK} of ${LH_ATT} attached volumes fresh; target ${LH_URL})${LH_TAIL}"
+            elif [[ $LH_ATT -eq 0 ]]; then
+              record skip "$LH_NAME" "no attached volume is covered by a backup RecurringJob, so this row measured nothing${LH_TAIL}"
+            else
+              record ok "$LH_NAME" "${LH_OK} of ${LH_ATT} attached volumes have a completed backup, oldest ${LH_OLDEST}h ago (target ${LH_URL})${LH_TAIL}"
+            fi
+          fi
+        fi
+      fi
+    fi
+    rm -f "$LH_ERR"
+
     if [[ $FAIL_COUNT -gt 0 ]]; then
       STATUS_TAG="❌ ${FAIL_COUNT} FAIL"
       [[ $WARN_COUNT -gt 0 ]] && STATUS_TAG="${STATUS_TAG}, ${WARN_COUNT} WARN"
