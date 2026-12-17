@@ -2719,6 +2719,8 @@ data:
     #   (3) Per ATTACHED covered volume, the newest Completed Backup: none or
     #       older than 48h is fail, older than 26h is warn (row 6's and row 19's
     #       thresholds — the job is daily). Each failure names namespace/PVC.
+    #       A volume with no backup that was created under 26h ago is warn,
+    #       not fail: the nightly job may not have reached it yet (#301).
     #   (4) Detached covered volumes are listed and NOT counted as covered:
     #       Longhorn skips them (`Cannot create job for ... volume in state
     #       detached`), so a green row must not imply they were backed up.
@@ -2743,7 +2745,11 @@ data:
       if [[ -z "$LH_URL" ]]; then
         record skip "$LH_NAME" "no backup target is configured (BackupTarget default has no URL), so no volume backup was asked for — this is not a statement that volumes are protected"
       elif [[ "$LH_AVAIL" != "true" ]]; then
-        LH_WHY=$(echo "$LH_BT_JSON" | jq -r '[.items[]? | select(.metadata.name == "default")][0].status.conditions[]? | select(.type == "Unavailable" and .status == "True") | .message // .reason // ""' 2>/dev/null | head -1 | cut -c1-200)
+        # When the message carries mount.nfs's own words, start there: the
+        # message leads with the engine binary's long path, and a plain 200-char
+        # cut ended inside it, before `Operation not permitted` (#301).
+        LH_WHY=$(echo "$LH_BT_JSON" | jq -r '[.items[]? | select(.metadata.name == "default")][0].status.conditions[]? | select(.type == "Unavailable" and .status == "True") | (.message // .reason // "")
+          | if test("mount\\.nfs[0-9]*:") then capture("(?<c>mount\\.nfs[0-9]*:.*)").c else . end' 2>/dev/null | head -1 | cut -c1-200)
         record fail "$LH_NAME" "backup target ${LH_URL} is unavailable (status.available=${LH_AVAIL}${LH_WHY:+: ${LH_WHY}}) — no volume backup can succeed, whatever the daily-backup CronJob reports"
       else
         LH_RJ_JSON=$(kubectl -n longhorn-system get recurringjobs.longhorn.io -o json 2>/dev/null) || LH_RJ_JSON=""
@@ -2788,7 +2794,13 @@ data:
                   elif .status.state != "attached" then "detached\t\($id)\t"
                   else
                     ([$done[] | select(.v == $vn) | .t]) as $ts
-                    | if ($ts | length) == 0 then "none\t\($id)\t"
+                    | (.metadata.creationTimestamp // "" | epoch) as $born
+                    | if ($ts | length) == 0 then
+                        # Created under 26h ago: the nightly job may not have
+                        # reached it yet, so not a failure (#301).
+                        (if $born != null and (($now - $born) / 3600) < 26
+                         then "new\t\($id)\t\((($now - $born) / 3600) | floor)"
+                         else "none\t\($id)\t" end)
                       else ([$ts[] | epoch] | map(select(. != null))) as $eps
                         | if ($eps | length) == 0 then "unparsed\t\($id)\t\($ts | max)"
                           else ((($now - ($eps | max)) / 3600) | floor) as $age
@@ -2812,6 +2824,7 @@ data:
                 late)        LH_WARNS+=("${LH_ID} last backup ${LH_V}h ago"); LH_ATT=$((LH_ATT + 1)) ;;
                 stale)       LH_FAILS+=("${LH_ID} last backup ${LH_V}h ago"); LH_ATT=$((LH_ATT + 1)) ;;
                 none)        LH_FAILS+=("${LH_ID} has no completed backup"); LH_ATT=$((LH_ATT + 1)) ;;
+                new)         LH_WARNS+=("${LH_ID} has no backup yet (volume created ${LH_V}h ago, before its first nightly run)"); LH_ATT=$((LH_ATT + 1)) ;;
                 unparsed)    LH_WARNS+=("${LH_ID} backup time unparseable (${LH_V})"); LH_ATT=$((LH_ATT + 1)) ;;
                 detached)    LH_DET+=("$LH_ID") ;;
                 unscheduled) LH_UNS+=("$LH_ID") ;;
