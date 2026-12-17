@@ -2745,11 +2745,16 @@ data:
       if [[ -z "$LH_URL" ]]; then
         record skip "$LH_NAME" "no backup target is configured (BackupTarget default has no URL), so no volume backup was asked for — this is not a statement that volumes are protected"
       elif [[ "$LH_AVAIL" != "true" ]]; then
-        # When the message carries mount.nfs's own words, start there: the
-        # message leads with the engine binary's long path, and a plain 200-char
-        # cut ended inside it, before `Operation not permitted` (#301).
-        LH_WHY=$(echo "$LH_BT_JSON" | jq -r '[.items[]? | select(.metadata.name == "default")][0].status.conditions[]? | select(.type == "Unavailable" and .status == "True") | (.message // .reason // "")
-          | if test("mount\\.nfs[0-9]*:") then capture("(?<c>mount\\.nfs[0-9]*:.*)").c else . end' 2>/dev/null | head -1 | cut -c1-200)
+        # When the message carries mount.nfs's own words, report every DISTINCT
+        # one, not the first: the message leads with the engine binary's long
+        # path (a plain 200-char cut ended inside it), and Longhorn tries NFS
+        # 4.2, 4.1, 4.0 in turn with one `mount.nfs4:` line each. On jg-jiahd the
+        # first was always "Protocol not supported" (the NAS has no 4.2) while
+        # the cause, "Operation not permitted", was in the other two (#301;
+        # FO2 [8d6861] caught the first-line version on the captured message).
+        LH_WHY=$(echo "$LH_BT_JSON" | jq -r '[.items[]? | select(.metadata.name == "default")][0].status.conditions[]? | select(.type == "Unavailable" and .status == "True") | (.message // .reason // "") | . as $m
+          | ([scan("mount\\.nfs[0-9]*: [^\n]*") | sub("^mount\\.nfs[0-9]*: "; "") | sub(" for .*"; "")] | unique) as $c
+          | if ($c | length) > 0 then "mount.nfs: " + ($c | join("; ")) else $m end' 2>/dev/null | head -1 | cut -c1-200)
         record fail "$LH_NAME" "backup target ${LH_URL} is unavailable (status.available=${LH_AVAIL}${LH_WHY:+: ${LH_WHY}}) — no volume backup can succeed, whatever the daily-backup CronJob reports"
       else
         LH_RJ_JSON=$(kubectl -n longhorn-system get recurringjobs.longhorn.io -o json 2>/dev/null) || LH_RJ_JSON=""

@@ -249,12 +249,22 @@ run old-volume-no-backup \
 "[fail] Longhorn volume backups — rakazo/rakazo-new has no completed backup (1 of 2 attached volumes fresh; target $URL)"
 
 # ── 7. #301: the cause survives the 200-char cut ────────────────────────────
-# Shape of jg-jiahd's real message on 2026-12-17: a long engine-binary path
-# first, mount.nfs's own words last. A plain cut ended inside the path.
-LONG="failed to list backup volumes in nfs://10.9.2.13:/volume3/backup1/longhorn: error listing backup volume names: failed to execute: /var/lib/longhorn/engine-binaries/longhornio-longhorn-engine-v1.12.0/longhorn [/var/lib/longhorn/engine-binaries/longhornio-longhorn-engine-v1.12.0/longhorn backup ls --volume-only nfs://10.9.2.13:/volume3/backup1/longhorn], output Cannot mount using NFSv4: mount.nfs4: Operation not permitted, error exit status 1"
+# Shape of jg-jiahd's captured message (FO2 [8d6861], 2026-12-17): a long
+# engine-binary path first, then ONE `mount.nfs4:` line per NFS version tried
+# (4.2, 4.1, 4.0). The first line is "Protocol not supported" because that NAS
+# has no 4.2; the cause is in the other two. A row that takes the first line
+# names the wrong cause — 19ff823 did, and a one-line fixture could not see it.
+P="/var/lib/longhorn/engine-binaries/longhornio-longhorn-engine-v1.12.0/longhorn"
+M="/var/lib/longhorn-backupstore-mounts/10_9_2_13/volume3/backup1/longhorn"
+LONG="failed to list backup volumes: failed to execute: $P [$P backup ls --volume-only nfs://10.9.2.13:/volume3/backup1/longhorn], output Cannot mount using NFSv4\\nOutput: mount.nfs4: Protocol not supported for 10.9.2.13:/volume3/backup1/longhorn on $M\\nOutput: mount.nfs4: Operation not permitted for 10.9.2.13:/volume3/backup1/longhorn on $M\\nOutput: mount.nfs4: Operation not permitted for 10.9.2.13:/volume3/backup1/longhorn on $M\\n, error exit status 1"
 BT="$(bt "nfs://10.9.2.13:/volume3/backup1/longhorn" false "$LONG")"
 run cause-kept \
-"[fail] Longhorn volume backups — backup target nfs://10.9.2.13:/volume3/backup1/longhorn is unavailable (status.available=false: mount.nfs4: Operation not permitted, error exit status 1) — no volume backup can succeed, whatever the daily-backup CronJob reports"
+"[fail] Longhorn volume backups — backup target nfs://10.9.2.13:/volume3/backup1/longhorn is unavailable (status.available=false: mount.nfs: Operation not permitted; Protocol not supported) — no volume backup can succeed, whatever the daily-backup CronJob reports"
+
+# A message with no mount.nfs in it is passed through (then cut at 200).
+BT="$(bt "$URL" false "dial tcp 10.0.0.1:2049: i/o timeout")"
+run cause-other \
+"[fail] Longhorn volume backups — backup target $URL is unavailable (status.available=false: dial tcp 10.0.0.1:2049: i/o timeout) — no volume backup can succeed, whatever the daily-backup CronJob reports"
 
 # ── cross-case: the two that must never be green ────────────────────────────
 for c in target-unavailable no-completed-backup stale; do
