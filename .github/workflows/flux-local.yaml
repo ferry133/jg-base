@@ -257,6 +257,13 @@ jobs:
       - name: daily-check backup CronJob row
         run: bash scripts/check-backup-cronjob-row.sh
 
+      # #299: row 6 reads the daily-backup CronJob, which exits 0 when every
+      # Longhorn volume backup fails. Row 34 asks Longhorn's own objects; the
+      # cases that must keep holding are "target unavailable -> fail" and "an
+      # attached covered volume with no completed backup -> fail".
+      - name: daily-check Longhorn backup row
+        run: bash scripts/check-longhorn-backup-row.sh
+
       # #215: rows 2 and 15 discarded kubectl's stderr and exit status, so a
       # list that could not be read was an empty not-Ready list, i.e. ✅. The
       # cases that must keep holding are the unreadable ones never rendering ok;

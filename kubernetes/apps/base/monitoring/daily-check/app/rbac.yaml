@@ -48,6 +48,16 @@ rules:
   - apiGroups: ["cilium.io"]
     resources: ["ciliumloadbalancerippools"]
     verbs: ["get", "list"]
+  # Row 34 reads Longhorn's own backup state, because the daily-backup
+  # CronJob exits 0 when every volume fails (#299). Read-only; these objects
+  # hold no credentials (a target's secret is referenced by name only).
+  - apiGroups: ["longhorn.io"]
+    resources:
+      - backuptargets
+      - backups
+      - volumes
+      - recurringjobs
+    verbs: ["get", "list"]
   - apiGroups: ["apps"]
     resources:
       - deployments
