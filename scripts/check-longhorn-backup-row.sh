@@ -80,6 +80,7 @@ H6="2025-12-31T18:00:00Z"
 H6_FRAC="2025-12-31T18:00:00.123456Z"
 H30="2025-12-30T18:00:00Z"
 H70="2025-12-29T02:00:00Z"
+H10="2025-12-31T14:00:00Z"
 URL="nfs://10.0.0.1:/volume1/backup1/longhorn"
 FAILED=0
 declare -A GOT=()
@@ -94,7 +95,12 @@ bt() {
 # $1=name $2=task $3=groups JSON
 rj() { printf '{"metadata":{"name":"%s"},"spec":{"task":"%s","groups":%s}}' "$1" "$2" "$3"; }
 # $1=volume name $2=state $3=ns $4=pvc $5=labels JSON
-vol() { printf '{"metadata":{"name":"%s","labels":%s},"status":{"state":"%s","kubernetesStatus":{"namespace":"%s","pvcName":"%s"}}}' "$1" "$5" "$2" "$3" "$4"; }
+# $6=creationTimestamp (optional; omitted = the field is absent)
+vol() {
+  local born=""
+  [[ -n "${6:-}" ]] && born=",\"creationTimestamp\":\"$6\""
+  printf '{"metadata":{"name":"%s","labels":%s%s},"status":{"state":"%s","kubernetesStatus":{"namespace":"%s","pvcName":"%s"}}}' "$1" "$5" "$born" "$2" "$3" "$4"
+}
 # $1=volume name $2=state $3=backupCreatedAt
 bk() { printf '{"metadata":{"name":"backup-%s-%s","labels":{"backup-volume":"%s"}},"status":{"volumeName":"%s","state":"%s","backupCreatedAt":"%s"}}' "$1" "$RANDOM" "$1" "$1" "$2" "$3"; }
 items() { local IFS=,; printf '{"items":[%s]}' "$*"; }
@@ -228,6 +234,37 @@ VOL="$(items \
 BK="$(items "$(bk pvc-a Completed "$H6")" "$(bk pvc-d Completed "$H6")")"
 run membership \
 "[ok] Longhorn volume backups — 2 of 2 attached volumes have a completed backup, oldest 6h ago (target $URL) | in no backup RecurringJob: rakazo/rakazo-data"
+
+# ── 6. #301: a volume created after the last nightly run ───────────────────
+# No backup and created 10h ago: the job has not reached it yet -> warn. The
+# same volume created 30h ago has missed a run -> fail. Without a creation
+# time the row cannot tell, so it stays fail (the #299 behaviour).
+VOL="$(items "$(vol pvc-a attached db postgres-data "$DEF")" "$(vol pvc-n attached rakazo rakazo-new "$DEF" "$H10")")"
+BK="$(items "$(bk pvc-a Completed "$H6")")"
+run new-volume \
+"[warn] Longhorn volume backups — rakazo/rakazo-new has no backup yet (volume created 10h ago, before its first nightly run) (1 of 2 attached volumes fresh; target $URL)"
+
+VOL="$(items "$(vol pvc-a attached db postgres-data "$DEF")" "$(vol pvc-n attached rakazo rakazo-new "$DEF" "$H30")")"
+run old-volume-no-backup \
+"[fail] Longhorn volume backups — rakazo/rakazo-new has no completed backup (1 of 2 attached volumes fresh; target $URL)"
+
+# ── 7. #301: the cause survives the 200-char cut ────────────────────────────
+# Shape of jg-jiahd's captured message (FO2 [8d6861], 2026-12-17): a long
+# engine-binary path first, then ONE `mount.nfs4:` line per NFS version tried
+# (4.2, 4.1, 4.0). The first line is "Protocol not supported" because that NAS
+# has no 4.2; the cause is in the other two. A row that takes the first line
+# names the wrong cause — 19ff823 did, and a one-line fixture could not see it.
+P="/var/lib/longhorn/engine-binaries/longhornio-longhorn-engine-v1.12.0/longhorn"
+M="/var/lib/longhorn-backupstore-mounts/10_9_2_13/volume3/backup1/longhorn"
+LONG="failed to list backup volumes: failed to execute: $P [$P backup ls --volume-only nfs://10.9.2.13:/volume3/backup1/longhorn], output Cannot mount using NFSv4\\nOutput: mount.nfs4: Protocol not supported for 10.9.2.13:/volume3/backup1/longhorn on $M\\nOutput: mount.nfs4: Operation not permitted for 10.9.2.13:/volume3/backup1/longhorn on $M\\nOutput: mount.nfs4: Operation not permitted for 10.9.2.13:/volume3/backup1/longhorn on $M\\n, error exit status 1"
+BT="$(bt "nfs://10.9.2.13:/volume3/backup1/longhorn" false "$LONG")"
+run cause-kept \
+"[fail] Longhorn volume backups — backup target nfs://10.9.2.13:/volume3/backup1/longhorn is unavailable (status.available=false: mount.nfs: Operation not permitted; Protocol not supported) — no volume backup can succeed, whatever the daily-backup CronJob reports"
+
+# A message with no mount.nfs in it is passed through (then cut at 200).
+BT="$(bt "$URL" false "dial tcp 10.0.0.1:2049: i/o timeout")"
+run cause-other \
+"[fail] Longhorn volume backups — backup target $URL is unavailable (status.available=false: dial tcp 10.0.0.1:2049: i/o timeout) — no volume backup can succeed, whatever the daily-backup CronJob reports"
 
 # ── cross-case: the two that must never be green ────────────────────────────
 for c in target-unavailable no-completed-backup stale; do
