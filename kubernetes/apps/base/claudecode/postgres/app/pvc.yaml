@@ -10,7 +10,10 @@ spec:
   # all, and a database on NFS was never right anyway (#73). A cluster whose
   # cluster-secrets carries DB_STORAGE_CLASS (all re-rendered ones) is
   # unaffected by the fallback.
-  storageClassName: ${DB_STORAGE_CLASS:=local-path}
+  # CLAUDECODE_DB_STORAGE_CLASS, when set and non-empty, moves this claim
+  # alone (ferry133/jg-extras#49): one shared switch made the push that moved
+  # this volume fail every extra's dry-run with `spec is immutable`.
+  storageClassName: ${CLAUDECODE_DB_STORAGE_CLASS:=${DB_STORAGE_CLASS:=local-path}}
   resources:
     requests:
       storage: 5Gi
