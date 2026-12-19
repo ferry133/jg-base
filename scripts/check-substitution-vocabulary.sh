@@ -33,7 +33,11 @@ vocab = {
     if line.strip() and not line.startswith("#")
 }
 
-VAR = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[-=+][^}]*)?\}")
+# Match the name and stop: do not consume the default. A default can itself
+# be a substitution — ${CLAUDECODE_DB_STORAGE_CLASS:=${DB_STORAGE_CLASS:=local-path}}
+# (ferry133/jg-extras#49) — and consuming it hid the inner name, so
+# DB_STORAGE_CLASS read as stale while the claim still depended on it.
+VAR = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)(?=\}|:[-=+])")
 ANNOT = re.compile(r"kustomize\.toolkit\.fluxcd\.io/substitute:\s*\"?disabled\"?")
 
 used = {}          # name -> [locations]
