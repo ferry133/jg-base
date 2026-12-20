@@ -176,9 +176,31 @@ data:
     # outcomes as a database -- absent when the workload is not installed,
     # failed when the probe cannot answer or the capture is empty -- and the
     # same published name shape, `<ns>/<label>`.
+    #
+    # Optional 7th argument `gnu-changed-ok`: accept GNU tar's exit 1, which
+    # GNU documents as "some files differ" -- a file changed while it was being
+    # read, and the archive is still complete and readable. A tree a live
+    # daemon writes into hits this on some nights and not others: freepbx's
+    # /data/var/lib/asterisk failed 1 of 3 back-to-back captures on jcom
+    # (2026-12-21, "file changed as we read it", TAR_RC=1). Without the flag
+    # that night would read as a failed backup and the next as a good one, for
+    # the same archive shape.
+    #
+    # Opt-in per call, and only where the image's tar has been READ as GNU
+    # (freepbx: GNU tar 1.30, measured): busybox tar's exit 1 is a general
+    # error, so treating 1 as success there would turn a broken capture green.
+    # Exit 2 and above, and any exec/transport failure, still fail -- the
+    # wrapper passes them through, and kubectl reports a dropped stream on its
+    # own exit code, not the remote one.
     capture_tree() {
-      local ns="$1" ref="$2" parent="$3" dir="$4" out="$5" label="$6"
+      local ns="$1" ref="$2" parent="$3" dir="$4" out="$5" label="$6" mode="${7:-}"
       local name="${ns}/${label}" probe
+      local -a remote=(tar -czf - -C "$parent" "$dir")
+      if [[ "$mode" == gnu-changed-ok ]]; then
+        # $1/$2 are bound by sh itself; nothing here is interpolated into the
+        # script text.
+        remote=(sh -c 'tar -czf - -C "$1" "$2"; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' capture "$parent" "$dir")
+      fi
       if ! probe="$(kubectl -n "$ns" get "$ref" 2>&1 >/dev/null)"; then
         if [[ "$probe" == *NotFound* ]]; then
           log "${name}: not installed (${ref})"
@@ -192,10 +214,13 @@ data:
       log "capturing ${name} (${ref}:${parent}/${dir})"
       # -C parent dir, so the archive unpacks as dir/ rather than an absolute
       # path.
-      if kubectl -n "$ns" exec "$ref" -- tar -czf - -C "$parent" "$dir" \
+      if kubectl -n "$ns" exec "$ref" -- "${remote[@]}" \
            > "$STAGE/${out}" 2>"$WORK/err"; then
         if [[ -s "$STAGE/${out}" ]]; then
           log "  $(wc -c <"$STAGE/${out}") bytes"
+          if grep -q 'file changed as we read it' "$WORK/err"; then
+            log "  note: a file changed while it was read (GNU tar exit 1, archive kept)"
+          fi
           DUMPED=$((DUMPED + 1)); DUMPED_NAMES="${DUMPED_NAMES} ${name}"
         else
           log "  ERROR: capture is empty"; rm -f "$STAGE/${out}"
@@ -243,6 +268,25 @@ data:
     # family (the official postgres image trusts local connections), NOT
     # measured on a cluster as of this change.
     dump_db postgres hindsight statefulset/hindsight-postgresql hindsight-postgresql
+
+    # jg-extras freepbx/freepbx: its file volumes (ferry133/jg-extras#51).
+    # FreePBX keeps its configuration in files, not in the database above, and
+    # until #51 those files went only to an NFS share in the same building,
+    # granted per source IP and silent when it broke (three days on jcom,
+    # 2026-12-18 to -21). The extra's own NFS CronJobs are removed in jg-extras.
+    #
+    # ONE capture of /data covers etc, var and data, read on jcom 2026-12-21:
+    # the image symlinks /etc/asterisk -> /data/etc/asterisk and
+    # /var/lib/asterisk -> /data/var/lib/asterisk, so the etc and var PVCs are
+    # mounted INSIDE /data, and GNU tar crosses mount points by default.
+    # Measured 135 MB compressed, 4652 entries under data/etc/asterisk/ and
+    # data/var/lib/asterisk/. Capturing /etc/asterisk instead would archive the
+    # symlink and nothing else.
+    # certs is its own mount (/etc/apache2/certs), empty on jcom; kept because
+    # the old file backup kept it.
+    # Not here, as in the old backup: www (web app code), usr (modules), log.
+    capture_tree freepbx deploy/freepbx / data freepbx-data.tar.gz freepbx-data gnu-changed-ok
+    capture_tree freepbx deploy/freepbx /etc/apache2 certs freepbx-certs.tar.gz freepbx-certs gnu-changed-ok
 
     log "databases: ${DUMPED} dumped, ${ABSENT} not installed, ${BROKEN} failed"
 
